@@ -177,11 +177,11 @@ const fixture = path.join(__dirname, 'test', 'fixtures', 'interop')
 // next to this one stands in for it.
 const compactEncoding = path.join(__dirname, '..', 'compact-encoding-kotlin')
 
-let built = null
+let classpath = null
 
 // The fixture is built once, as building it the first time fetches and compiles its dependencies.
 function buildFixture() {
-  if (built) return built
+  if (classpath) return classpath
 
   const { source, dependencies } = generate(schema, { package: 'interop' })
 
@@ -240,22 +240,36 @@ application { mainClass = "MainKt" }
 
   fs.writeFileSync(path.join(fixture, 'src', 'main', 'kotlin', 'Schema.kt'), source)
 
-  const result = spawnSync(path.join(fixture, 'gradlew'), ['installDist', '--quiet'], {
-    cwd: fixture,
-    encoding: 'utf8'
-  })
+  // Node only runs a batch file through a shell.
+  const result =
+    process.platform === 'win32'
+      ? spawnSync('gradlew.bat', ['installDist', '--quiet'], {
+          cwd: fixture,
+          encoding: 'utf8',
+          shell: true
+        })
+      : spawnSync(path.join(fixture, 'gradlew'), ['installDist', '--quiet'], {
+          cwd: fixture,
+          encoding: 'utf8'
+        })
+
+  if (result.error) throw result.error
 
   if (result.status !== 0) {
     throw new Error('Building the fixture failed\n' + result.stdout + result.stderr)
   }
 
-  built = path.join(fixture, 'build', 'install', 'interop', 'bin', 'interop')
+  classpath = path.join(fixture, 'build', 'install', 'interop', 'lib', '*')
 
-  return built
+  return classpath
 }
 
 function start(t, handlers = null) {
-  const child = spawn(buildFixture(), { stdio: ['pipe', 'pipe', 'inherit'] })
+  // Java is run directly, rather than through the launcher script, which is a batch file on
+  // Windows that Node can only run through a shell, and then cannot stop.
+  const child = spawn('java', ['-cp', buildFixture(), 'MainKt'], {
+    stdio: ['pipe', 'pipe', 'inherit']
+  })
 
   const stream = new Duplex({
     write(data, encoding, cb) {
