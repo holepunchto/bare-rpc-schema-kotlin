@@ -1,0 +1,9 @@
+node_modules
+coverage
+package-lock.json
+test/fixtures/interop/build
+test/fixtures/interop/.gradle
+test/fixtures/interop/.kotlin
+test/fixtures/interop/build.gradle.kts
+test/fixtures/interop/settings.gradle.kts
+test/fixtures/interop/src/main/kotlin/Schema.kt
