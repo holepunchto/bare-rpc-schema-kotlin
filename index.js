@@ -149,7 +149,7 @@ module.exports = function generate(schema, opts = {}) {
     source: lines.join('\n'),
     dependencies: {
       'com.github.holepunchto.bare-rpc-kotlin:bare-rpc-kotlin': 'v0.6.+',
-      'com.github.holepunchto.compact-encoding-kotlin:compact-encoding-kotlin': 'v0.4.+'
+      'com.github.holepunchto.compact-encoding-kotlin:compact-encoding-kotlin': 'v0.3.+'
     }
   }
 }
