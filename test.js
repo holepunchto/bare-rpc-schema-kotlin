@@ -173,10 +173,6 @@ function build(define = () => {}) {
 
 const fixture = path.join(__dirname, 'test', 'fixtures', 'interop')
 
-// Until compact-encoding-kotlin is released with the codecs the generated code needs, a checkout
-// next to this one stands in for it.
-const compactEncoding = path.join(__dirname, '..', 'compact-encoding-kotlin')
-
 let classpath = null
 
 // The fixture is built once, as building it the first time fetches and compiles its dependencies.
@@ -184,22 +180,6 @@ function buildFixture() {
   if (classpath) return classpath
 
   const { source, dependencies } = generate(schema, { package: 'interop' })
-
-  const includes = fs.existsSync(compactEncoding)
-    ? `
-includeBuild(${JSON.stringify(compactEncoding)}) {
-  dependencySubstitution {
-    substitute(module("com.github.holepunchto.compact-encoding-kotlin:compact-encoding-kotlin"))
-      .using(project(":"))
-  }
-}
-`
-    : ''
-
-  fs.writeFileSync(
-    path.join(fixture, 'settings.gradle.kts'),
-    `rootProject.name = "interop"\n${includes}`
-  )
 
   const implementations = Object.entries(dependencies).map(
     ([name, version]) => `  implementation(${JSON.stringify(`${name}:${version}`)})`

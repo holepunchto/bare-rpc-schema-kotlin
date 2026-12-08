@@ -132,7 +132,7 @@ It throws a `SchemaError` from `bare-rpc-schema` when the schema cannot be expre
 
 ## Tests
 
-The tests build a Gradle project with the generated source and run it against the JavaScript generator of `bare-rpc-schema`, so they need Java 17 or later. The first run fetches Gradle and the Kotlin dependencies. When `compact-encoding-kotlin` is checked out next to this module, the tests build against it instead of the published version.
+The tests build a Gradle project with the generated source and run it against the JavaScript generator of `bare-rpc-schema`, so they need Java 17 or later. The first run fetches Gradle and the Kotlin dependencies.
 
 ## License
 
