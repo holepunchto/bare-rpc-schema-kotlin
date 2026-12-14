@@ -57,9 +57,12 @@ const ce = 'to.holepunch.compactEncoding'
 const rpc = 'to.holepunch.bare.rpc'
 
 // Every name is qualified or imported under a name with a leading `_`, which no generated name
-// takes, so that no type of the schema hides one.
+// takes, so that no type of the schema hides one, and no namespace hides a package that an
+// expression names.
 const imports = [
   'import kotlinx.coroutines.flow.map as _map',
+  `import ${rpc}.Reply as _Reply`,
+  `import ${rpc}.Rpc as _Rpc`,
   ...[
     'Codec',
     'DecodingException',
@@ -138,7 +141,12 @@ module.exports = function generate(schema, opts = {}) {
   }
 
   for (const role of roles) {
-    lines.push(generateHandlers(json, role, names), generateClass(json, role, names))
+    const tree = treeOf(json, role)
+
+    lines.push(
+      ...levelsOf(tree).map((level) => generateHandlers(role, level, names)),
+      generateClass(role, tree, names)
+    )
   }
 
   lines.push(runtime)
@@ -317,11 +325,10 @@ function readFields(fields, names) {
   )
 }
 
-function generateHandlers(json, role, names) {
-  const name = pascal(role) + 'Handlers'
-  const served = json.commands.filter((command) => command.server === role)
+function generateHandlers(role, level, names) {
+  const name = handlersName(role, level.path)
 
-  const functions = served.map((command) => {
+  const functions = level.served.map((command) => {
     const signature = `public suspend fun ${names.memberOf(command)}(${handlerParams(command, names)})`
 
     if (command.kind === 'event') return `  ${signature} {}`
@@ -329,12 +336,22 @@ function generateHandlers(json, role, names) {
     return `  ${signature}: ${handlerResult(command, names)} =\n    throw _unknown(request.command)`
   })
 
-  const body = functions.length === 0 ? '' : ` {\n${functions.join('\n\n')}\n}`
+  const properties = [...level.namespaces.keys()].map(
+    (namespace) => `\
+  /** The handlers of the namespace '${namespace}', or \`null\` to keep those in place. */
+  public val ${escape(camel(namespace))}: ${names.handlersOf(role, [...level.path, namespace])}?
+    get() = null`
+  )
+
+  const members = [...functions, ...properties]
+  const body = members.length === 0 ? '' : ` {\n${members.join('\n\n')}\n}`
+  const within = level.path.length === 0 ? '' : ` within the namespace '${level.path.join('/')}'`
 
   return `\
 /**
- * The handlers of the commands that the role '${role}' serves. A request whose handler is left out is
- * rejected with the code \`UNKNOWN_COMMAND\`, and an event whose handler is left out is dropped.
+ * The handlers of the commands that the role '${role}' serves${within}.
+ * A request whose handler is left out is rejected with the code \`UNKNOWN_COMMAND\`, and an event
+ * whose handler is left out is dropped.
  */
 public interface ${name}${body}
 `
@@ -373,26 +390,41 @@ function handlerResult(command, names) {
   return response.stream ? `kotlinx.coroutines.flow.Flow<${type}>` : type
 }
 
-function generateClass(json, role, names) {
+function generateClass(role, tree, names) {
   const name = pascal(role)
-  const served = json.commands.filter((command) => command.server === role)
-  const sent = json.commands.filter((command) => command.client === role)
+  const levels = levelsOf(tree)
 
-  const requests = served
-    .filter((command) => command.kind === 'request')
-    .map((command) => `${command.id}uL -> ${generateRoute(command, names)}`)
+  // The handlers of every level are replaced as one, so that a command never sees those of one
+  // level replaced and those of another not yet.
+  const fields = levels.map(
+    (level) => `val ${handlersField(level.path)}: ${names.handlersOf(role, level.path)},`
+  )
 
-  const events = served
-    .filter((command) => command.kind === 'event')
-    .map((command) => {
-      const args = command.data
-        ? `_decode(${codecOf(command.data, names)}, event.data), event`
-        : 'event'
+  const initial = levels.map((level) => {
+    const type = names.handlersOf(role, level.path)
+    const given = ['handlers', ...level.path.map((namespace) => escape(camel(namespace)))]
 
-      return `${command.id}uL -> handlers.${names.memberOf(command)}(${args})`
-    })
+    return `${given.join('?.')} ?: object : ${type} {},`
+  })
 
-  const methods = sent.map((command) => indent(generateMethod(command, names), 2))
+  const requests = []
+  const events = []
+
+  for (const level of levels) {
+    const handlers = `levels.${handlersField(level.path)}`
+
+    for (const command of level.served) {
+      if (command.kind === 'request') {
+        requests.push(`${command.id}uL -> ${generateRoute(command, handlers, names)}`)
+      } else {
+        const args = command.data
+          ? `_decode(${codecOf(command.data, names)}, event.data), event`
+          : 'event'
+
+        events.push(`${command.id}uL -> ${handlers}.${names.memberOf(command)}(${args})`)
+      }
+    }
+  }
 
   return `\
 /**
@@ -402,16 +434,25 @@ function generateClass(json, role, names) {
 public class ${name}(
   transport: ${rpc}.Transport,
   scope: kotlinx.coroutines.CoroutineScope,
-  handlers: ${name}Handlers? = null,
+  handlers: ${names.handlersOf(role, [])}? = null,
   maxFrameSize: kotlin.Int = _MAX_FRAME_SIZE,
   maxBufferedBytes: kotlin.Int = _MAX_BUFFERED_BYTES,
 ) {
-  @kotlin.concurrent.Volatile
-  private var _handlers: ${name}Handlers = handlers ?: object : ${name}Handlers {}
+  private data class _Levels(
+${indent(fields.join('\n'), 4)}
+  )
+
+  @OptIn(kotlin.concurrent.atomics.ExperimentalAtomicApi::class)
+  private val _levels =
+    kotlin.concurrent.atomics.AtomicReference(
+      _Levels(
+${indent(initial.join('\n'), 8)}
+      )
+    )
 
   /** The connection to the peer. */
   public val rpc: ${rpc}.Rpc =
-    ${rpc}.Rpc(
+    _Rpc(
       transport,
       scope,
       object : ${rpc}.Handler {
@@ -423,29 +464,130 @@ public class ${name}(
       maxFrameSize,
       maxBufferedBytes,
     )
+${indent(generateMembers(role, tree, names), 2)}
+  @OptIn(kotlin.concurrent.atomics.ExperimentalAtomicApi::class)
+  private fun _replace(next: (_Levels) -> _Levels) {
+    while (true) {
+      val current = _levels.load()
 
-  /** Replaces the handlers as a whole. */
-  public fun handle(handlers: ${name}Handlers) {
-    _handlers = handlers
+      if (_levels.compareAndSet(current, next(current))) return
+    }
   }
 
+  @OptIn(kotlin.concurrent.atomics.ExperimentalAtomicApi::class)
   private suspend fun _request(request: ${rpc}.IncomingRequest): ${rpc}.Reply {
-    val handlers = _handlers
+    val levels = _levels.load()
 
     return when (request.command) {
 ${indent([...requests, 'else -> throw _unknown(request.command)'].join('\n'), 6)}
     }
   }
 
+  @OptIn(kotlin.concurrent.atomics.ExperimentalAtomicApi::class)
   private suspend fun _event(event: ${rpc}.IncomingEvent) {
-    val handlers = _handlers
+    val levels = _levels.load()
 
     when (event.command) {
 ${indent([...events, 'else -> {}'].join('\n'), 6)}
     }
   }
-${methods.map((method) => '\n' + method).join('')}}
+}
 `
+}
+
+// The members that a role and each of its namespaces have alike.
+function generateMembers(role, level, names) {
+  const namespaces = [...level.namespaces]
+
+  const properties = namespaces.map(
+    ([namespace]) => `\
+/** The commands within the namespace '${namespace}'. */
+public val ${escape(camel(namespace))}: ${pascal(namespace)} = ${pascal(namespace)}(rpc)
+`
+  )
+
+  // The handlers of a nested namespace are kept where `handlers` has none for it, or for any
+  // namespace between.
+  const replaced = levelsOf(level).map((inner) => {
+    const field = handlersField(inner.path)
+    const nested = inner.path.slice(level.path.length).map((namespace) => escape(camel(namespace)))
+    const value = nested.length === 0 ? 'handlers' : `handlers.${nested.join('?.')} ?: it.${field}`
+
+    return `${field} = ${value},`
+  })
+
+  const what = level.path.length === 0 ? 'role' : 'namespace'
+
+  const handle = `\
+/**
+ * Replaces the handlers of the commands of the ${what}, and of each namespace within it that
+ * [handlers] has.
+ */
+public fun handle(handlers: ${names.handlersOf(role, level.path)}) {
+  _replace {
+    it.copy(
+${indent(replaced.join('\n'), 6)}
+    )
+  }
+}
+`
+
+  const methods = level.sent.map((command) => generateMethod(command, names))
+
+  const classes = namespaces.map(([namespace, inner]) => {
+    const members = generateMembers(role, inner, names)
+
+    return `\
+/**
+ * The commands within the namespace '${inner.path.join('/')}', over [rpc].
+ *
+ * @property rpc The connection to the peer.
+ */
+public inner class ${pascal(namespace)} internal constructor(public val rpc: ${rpc}.Rpc) {
+${indent(members.slice(1), 2)}}
+`
+  })
+
+  return [...properties, handle, ...methods, ...classes].map((member) => '\n' + member).join('')
+}
+
+// The commands that a role serves and sends, grouped by their namespaces.
+function treeOf(json, role) {
+  const root = levelOf([])
+
+  for (const command of json.commands) {
+    if (command.server !== role && command.client !== role) continue
+
+    let level = root
+
+    for (const namespace of command.name.split('/').slice(0, -1)) {
+      if (!level.namespaces.has(namespace)) {
+        level.namespaces.set(namespace, levelOf([...level.path, namespace]))
+      }
+
+      level = level.namespaces.get(namespace)
+    }
+
+    level[command.server === role ? 'served' : 'sent'].push(command)
+  }
+
+  return root
+}
+
+function levelOf(path) {
+  return { path, served: [], sent: [], namespaces: new Map() }
+}
+
+function levelsOf(level) {
+  return [level, ...[...level.namespaces.values()].flatMap(levelsOf)]
+}
+
+function handlersName(role, path) {
+  return pascal(role) + path.map(pascal).join('') + 'Handlers'
+}
+
+function handlersField(path) {
+  return path.length === 0 ? '_handlers' : `_${camel(path.join('/'))}Handlers`
 }
 
 function encoder(ref, names) {
@@ -456,7 +598,7 @@ function decoder(ref, names) {
   return `_map { _decode(${codecOf(ref, names)}, it) }`
 }
 
-function generateRoute(command, names) {
+function generateRoute(command, handlers, names) {
   const { request, response } = command
   const args = []
 
@@ -470,13 +612,13 @@ function generateRoute(command, names) {
 
   args.push('request')
 
-  const call = `handlers.${names.memberOf(command)}(${args.join(', ')})`
+  const call = `${handlers}.${names.memberOf(command)}(${args.join(', ')})`
 
-  if (response === null) return `{\n  ${call}\n  ${rpc}.Reply.Data(_empty)\n}`
+  if (response === null) return `{\n  ${call}\n  _Reply.Data(_empty)\n}`
 
-  if (response.stream) return `${rpc}.Reply.Stream(${call}.${encoder(response.type, names)})`
+  if (response.stream) return `_Reply.Stream(${call}.${encoder(response.type, names)})`
 
-  return `${rpc}.Reply.Data(_encode(${codecOf(response.type, names)}, ${call}))`
+  return `_Reply.Data(_encode(${codecOf(response.type, names)}, ${call}))`
 }
 
 function generateMethod(command, names) {
@@ -575,16 +717,30 @@ class Names {
 
     for (const role of roles) {
       claim(pascal(role), `Role '${role}'`)
-      claim(pascal(role) + 'Handlers', `The handlers of role '${role}'`)
+
+      for (const level of levelsOf(treeOf(json, role))) {
+        const owner =
+          level.path.length === 0
+            ? `role '${role}'`
+            : `namespace '${level.path.join('/')}' of role '${role}'`
+
+        claim(handlersName(role, level.path), `The handlers of ${owner}`)
+        checkGetters(level, owner)
+      }
     }
 
     for (const command of json.commands) {
-      const name = camel(command.name)
+      const parts = command.name.split('/')
 
-      if (reservedMembers.has(name)) {
-        throw SchemaError.RESERVED_NAME(
-          `Command '${command.name}' is named '${name}' in Kotlin, which is reserved`
-        )
+      for (const [i, part] of parts.entries()) {
+        const name = camel(part)
+        const what = i === parts.length - 1 ? 'Command' : 'Namespace'
+
+        if (reservedMembers.has(name)) {
+          throw SchemaError.RESERVED_NAME(
+            `${what} '${parts.slice(0, i + 1).join('/')}' is named '${name}' in Kotlin, which is reserved`
+          )
+        }
       }
     }
   }
@@ -601,7 +757,11 @@ class Names {
   }
 
   memberOf(command) {
-    return escape(camel(command.name))
+    return escape(camel(command.name.slice(command.name.lastIndexOf('/') + 1)))
+  }
+
+  handlersOf(role, path) {
+    return `${this.pkg}.${handlersName(role, path)}`
   }
 
   typeOf(ref) {
@@ -616,6 +776,26 @@ class Names {
         return `${this.typeOf(ref.type)}?`
       default:
         return `${this.pkg}.${pascal(ref.name)}`
+    }
+  }
+}
+
+// On the JVM, the property of a namespace is read with a method named after it, such as `getBlobs()`,
+// which a method of a command that is neither suspended nor takes data would clash with.
+function checkGetters(level, owner) {
+  const getters = new Map([['getRpc', "Property 'rpc'"]])
+
+  for (const namespace of level.namespaces.keys()) {
+    getters.set('get' + pascal(namespace), `Namespace '${[...level.path, namespace].join('/')}'`)
+  }
+
+  for (const command of level.sent) {
+    const getter = getters.get(camel(command.name.slice(command.name.lastIndexOf('/') + 1)))
+
+    if (getter !== undefined && command.response?.stream && command.request === null) {
+      throw SchemaError.DUPLICATE_NAME(
+        `${getter} and command '${command.name}' of ${owner} have the same method on the JVM`
+      )
     }
   }
 }
@@ -704,8 +884,9 @@ function escape(name) {
   return keywords.has(name) ? '`' + name + '`' : name
 }
 
+// Namespaces are words of the name too, so that a type such as `blobs/blob` is `BlobsBlob`.
 function camel(name) {
-  return name.replace(/-([a-z0-9])/g, (_, letter) => letter.toUpperCase())
+  return name.replace(/[-/]([a-z0-9])/g, (_, letter) => letter.toUpperCase())
 }
 
 function pascal(name) {

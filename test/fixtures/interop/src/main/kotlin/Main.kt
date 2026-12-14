@@ -1,5 +1,8 @@
+import interop.BlobsBlob
 import interop.Everything
 import interop.Guest
+import interop.GuestBlobsHandlers
+import interop.GuestBlobsIndexHandlers
 import interop.GuestHandlers
 import interop.Left
 import interop.Mode
@@ -96,6 +99,9 @@ private suspend fun check(guest: Guest) {
   expect(guest.hostShout(flowOf("a", "b")).toList() == listOf("A", "B"), "hostShout")
   expect(Mode.entries.map { it.value } == listOf("auto", "GET", "text/plain", "1080p", "self", "lone\uD800"), "Mode")
 
+  expect(guest.blobs.put(BlobsBlob(data = byteArrayOf(1, 2))) == 2uL, "blobs.put")
+  expect(guest.blobs.index.get() == listOf("a"), "blobs.index.get")
+
   guest.hostNote(7uL)
 }
 
@@ -163,6 +169,28 @@ public fun main(): Unit = runBlocking {
           values.collect { sum += it }
           return sum
         }
+
+        override suspend fun swap(request: IncomingRequest) {
+          guest.blobs.handle(
+            object : GuestBlobsHandlers {
+              override suspend fun size(request: IncomingRequest): ULong = 2uL
+            }
+          )
+        }
+
+        override val blobs =
+          object : GuestBlobsHandlers {
+            override suspend fun size(request: IncomingRequest): ULong = 1uL
+
+            override suspend fun changed(data: String, event: IncomingEvent) {
+              lock.withLock { notes.add("changed $data") }
+            }
+
+            override val index =
+              object : GuestBlobsIndexHandlers {
+                override suspend fun count(request: IncomingRequest): ULong = 1uL
+              }
+          }
       }
     )
 
