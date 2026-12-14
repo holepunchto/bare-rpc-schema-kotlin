@@ -90,11 +90,24 @@ test('events reach their handlers', { timeout: 600000 }, async (t) => {
   host.note('hello')
   host.in()
   host.ping()
+  host.blobs.changed('blob')
 
   let notes = []
-  while (notes.length < 2) notes = await host.default()
+  while (notes.length < 3) notes = await host.default()
 
-  t.alike(notes, ['hello', 'ping'])
+  t.alike(notes, ['changed blob', 'hello', 'ping'])
+})
+
+test('replacing the handlers of a namespace keeps the others', { timeout: 600000 }, async (t) => {
+  const { host } = start(t)
+
+  t.is(await host.blobs.size(), 1)
+
+  await host.swap()
+
+  t.is(await host.blobs.size(), 2)
+  t.is(await host.blobs.index.count(), 1)
+  t.is(await host.mode('auto'), 'auto')
 })
 
 test('Kotlin calls JavaScript', { timeout: 600000 }, async (t) => {
@@ -113,7 +126,11 @@ test('Kotlin calls JavaScript', { timeout: 600000 }, async (t) => {
     async *hostShout(values) {
       for await (const value of values) yield value.toUpperCase()
     },
-    hostNote: (n) => notes.push(n)
+    hostNote: (n) => notes.push(n),
+    blobs: {
+      put: (blob) => blob.data.length,
+      index: { get: () => ['a'] }
+    }
   })
 
   await host.run()
@@ -138,6 +155,40 @@ test('names that clash in Kotlin', (t) => {
   t.exception(
     () => example(build((s) => s.request('to-string', { server: 'bundle' }))),
     /RESERVED_NAME/
+  )
+  t.exception(
+    () =>
+      example(
+        build((s) => {
+          s.struct('blobs-blob', fields)
+          s.use('blobs', (blobs) => blobs.struct('blob', fields))
+        })
+      ),
+    /DUPLICATE_NAME/
+  )
+  t.exception(
+    () =>
+      example(
+        build((s) => {
+          s.struct('bundle-blobs-handlers', fields)
+          s.use('blobs', (blobs) => blobs.request('put', { server: 'bundle' }))
+        })
+      ),
+    /DUPLICATE_NAME/
+  )
+  t.exception(
+    () => example(build((s) => s.use('rpc', (rpc) => rpc.request('put', { server: 'bundle' })))),
+    /RESERVED_NAME/
+  )
+  t.exception(
+    () =>
+      example(
+        build((s) => {
+          s.request('get-blobs', { server: 'bundle', response: { stream: 'uint' } })
+          s.use('blobs', (blobs) => blobs.request('put', { server: 'bundle' }))
+        })
+      ),
+    /DUPLICATE_NAME/
   )
 })
 
